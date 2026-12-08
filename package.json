@@ -1,0 +1,17 @@
+{
+  "name": "clipstream",
+  "version": "1.0.0",
+  "description": "Scalable cloud-native short-video sharing app (COM769)",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "loadtest": "node scripts/loadtest.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@azure/cosmos": "^4.0.0",
+    "@azure/storage-blob": "^12.17.0"
+  },
+  "license": "MIT"
+}

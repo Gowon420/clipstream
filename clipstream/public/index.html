@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClipStream</title>
+<style>
+  :root { --bg:#0b0b10; --fg:#f5f5f7; --muted:#9a9aa8; --accent:#ff2d6f; --card:#171722; }
+  * { box-sizing: border-box; margin: 0; }
+  body { background: var(--bg); color: var(--fg); font: 15px/1.4 system-ui, sans-serif; }
+  header { position: fixed; top: 0; left: 0; right: 0; z-index: 10; display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; background: linear-gradient(#000a, transparent); }
+  header h1 { font-size: 20px; color: var(--accent); }
+  button { font: inherit; cursor: pointer; border: 0; border-radius: 20px; padding: 8px 16px; background: var(--accent); color: #fff; }
+  button.ghost { background: #ffffff22; }
+  #feed { height: 100vh; overflow-y: scroll; scroll-snap-type: y mandatory; }
+  .clip { height: 100vh; scroll-snap-align: start; position: relative; display: flex; justify-content: center; background: #000; }
+  .clip video { height: 100%; max-width: 100%; object-fit: contain; }
+  .info { position: absolute; left: 16px; bottom: 28px; max-width: 70%; text-shadow: 0 1px 4px #000; }
+  .info b { display: block; margin-bottom: 2px; }
+  .actions { position: absolute; right: 14px; bottom: 90px; display: flex; flex-direction: column; gap: 18px; align-items: center; }
+  .actions button { width: 52px; height: 52px; border-radius: 50%; padding: 0; font-size: 22px; background: #ffffff22; }
+  .actions span { display: block; text-align: center; font-size: 12px; margin-top: 2px; }
+  .empty { height: 100vh; display: grid; place-items: center; color: var(--muted); text-align: center; padding: 24px; }
+  dialog { background: var(--card); color: var(--fg); border: 1px solid #ffffff22; border-radius: 14px; padding: 20px; width: min(420px, 92vw); }
+  dialog::backdrop { background: #000a; }
+  dialog input, dialog textarea { width: 100%; margin: 6px 0 12px; padding: 10px; border-radius: 8px; border: 1px solid #ffffff33; background: #0b0b10; color: var(--fg); font: inherit; }
+  .row { display: flex; gap: 8px; justify-content: flex-end; }
+  #comments { max-height: 40vh; overflow: auto; margin-bottom: 10px; }
+  .cm { padding: 6px 0; border-bottom: 1px solid #ffffff14; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; margin-left: 6px; }
+  .positive { background: #1f7a4a; } .negative { background: #8c2f39; } .neutral, .mixed { background: #4a4a5a; }
+  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #000d; padding: 8px 16px; border-radius: 20px; display: none; z-index: 20; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ClipStream</h1>
+  <div>
+    <button id="uploadBtn" class="ghost">+ Upload</button>
+    <button id="authBtn">Log in</button>
+  </div>
+</header>
+<main id="feed" aria-live="polite"></main>
+
+<dialog id="authDlg">
+  <h3>Welcome</h3>
+  <label>Username<input id="au" autocomplete="username"></label>
+  <label>Password<input id="ap" type="password" autocomplete="current-password"></label>
+  <p id="aerr" style="color:#ff6b81;min-height:1.2em"></p>
+  <div class="row"><button class="ghost" id="aclose">Cancel</button><button class="ghost" id="reg">Register</button><button id="login">Log in</button></div>
+</dialog>
+
+<dialog id="upDlg">
+  <h3>Upload a clip</h3>
+  <label>Title<input id="ut" maxlength="80"></label>
+  <label>Caption<textarea id="uc" rows="2" maxlength="280"></textarea></label>
+  <input id="uf" type="file" accept="video/mp4,video/webm,video/quicktime">
+  <p id="uerr" style="color:#ff6b81;min-height:1.2em"></p>
+  <div class="row"><button class="ghost" id="uclose">Cancel</button><button id="usend">Post</button></div>
+</dialog>
+
+<dialog id="cmDlg">
+  <h3>Comments</h3>
+  <div id="comments"></div>
+  <input id="ctext" placeholder="Add a comment" maxlength="500">
+  <div class="row"><button class="ghost" id="cclose">Close</button><button id="csend">Send</button></div>
+</dialog>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem('token'), me = localStorage.getItem('me'), activeVideo = null;
+
+const toast = (t) => { const e = $('toast'); e.textContent = t; e.style.display = 'block'; setTimeout(() => e.style.display = 'none', 2500); };
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({}, opts.headers, token ? { Authorization: 'Bearer ' + token } : {});
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+function renderAuth() { $('authBtn').textContent = me ? `@${me} · Log out` : 'Log in'; }
+
+async function loadFeed() {
+  const videos = await api('/api/videos?limit=30');
+  const feed = $('feed');
+  if (!videos.length) { feed.innerHTML = '<div class="empty">No clips yet.<br>Log in and upload the first one.</div>'; return; }
+  feed.innerHTML = videos.map((v) => `
+    <section class="clip" data-id="${v.id}">
+      <video src="/api/videos/${v.id}/stream" loop playsinline muted preload="metadata"></video>
+      <div class="info"><b>@${esc(v.owner)}</b><div>${esc(v.title)}</div><small>${esc(v.caption)}</small></div>
+      <div class="actions">
+        <div><button data-like="${v.id}" aria-label="Like">♥</button><span id="l-${v.id}">${v.likes}</span></div>
+        <div><button data-cm="${v.id}" aria-label="Comments">💬</button><span id="c-${v.id}">${v.commentCount}</span></div>
+      </div>
+    </section>`).join('');
+  const io = new IntersectionObserver((entries) => entries.forEach((e) => {
+    const vid = e.target.querySelector('video');
+    if (e.isIntersecting) vid.play().catch(() => {}); else vid.pause();
+  }), { threshold: 0.7 });
+  feed.querySelectorAll('.clip').forEach((c) => io.observe(c));
+  feed.querySelectorAll('video').forEach((v) => v.addEventListener('click', () => { v.muted = !v.muted; }));
+}
+
+$('feed').addEventListener('click', async (e) => {
+  const like = e.target.closest('[data-like]'), cm = e.target.closest('[data-cm]');
+  try {
+    if (like) { const r = await api(`/api/videos/${like.dataset.like}/like`, { method: 'POST' }); $('l-' + like.dataset.like).textContent = r.likes; }
+    if (cm) { activeVideo = cm.dataset.cm; await showComments(); $('cmDlg').showModal(); }
+  } catch (err) { toast(err.message); if (/Authentication/.test(err.message)) $('authDlg').showModal(); }
+});
+
+async function showComments() {
+  const list = await api(`/api/videos/${activeVideo}/comments`);
+  $('comments').innerHTML = list.length ? list.map((c) =>
+    `<div class="cm"><b>@${esc(c.user)}</b><span class="badge ${c.sentiment.label}">${c.sentiment.label}</span><div>${esc(c.text)}</div></div>`).join('') : '<p>No comments yet.</p>';
+}
+$('csend').onclick = async () => {
+  try {
+    await api(`/api/videos/${activeVideo}/comments`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: $('ctext').value }) });
+    $('ctext').value = ''; await showComments();
+    const n = $('c-' + activeVideo); n.textContent = Number(n.textContent) + 1;
+  } catch (err) { toast(err.message); }
+};
+$('cclose').onclick = () => $('cmDlg').close();
+
+async function auth(kind) {
+  try {
+    const r = await api('/api/' + kind, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: $('au').value, password: $('ap').value }) });
+    token = r.token; me = r.username; localStorage.setItem('token', token); localStorage.setItem('me', me);
+    $('authDlg').close(); renderAuth(); toast('Welcome @' + me);
+  } catch (err) { $('aerr').textContent = err.message; }
+}
+$('login').onclick = () => auth('login');
+$('reg').onclick = () => auth('register');
+$('aclose').onclick = () => $('authDlg').close();
+$('authBtn').onclick = () => {
+  if (me) { token = me = null; localStorage.clear(); renderAuth(); } else $('authDlg').showModal();
+};
+
+$('uploadBtn').onclick = () => (me ? $('upDlg').showModal() : $('authDlg').showModal());
+$('uclose').onclick = () => $('upDlg').close();
+$('usend').onclick = async () => {
+  const f = $('uf').files[0];
+  if (!f) { $('uerr').textContent = 'Choose a video file'; return; }
+  $('usend').disabled = true; $('uerr').textContent = 'Uploading…';
+  try {
+    const q = new URLSearchParams({ title: $('ut').value, caption: $('uc').value });
+    await api('/api/videos?' + q, { method: 'POST', headers: { 'Content-Type': f.type }, body: f });
+    $('upDlg').close(); $('uerr').textContent = ''; toast('Posted!'); loadFeed();
+  } catch (err) { $('uerr').textContent = err.message; }
+  $('usend').disabled = false;
+};
+
+renderAuth(); loadFeed();
+</script>
+</body>
+</html>
